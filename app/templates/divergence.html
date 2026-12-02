@@ -2,20 +2,20 @@
 {% block title %}首次仓位分歧 · {{ session.name }}{% endblock %}
 {% block content %}
 <h1>首次仓位分歧</h1>
-<p class="lede">{{ session.name }} · 均线天数 N = <strong>{{ window }}</strong> · 共 {{ divergence_count }} 天仓位分歧</p>
+<p class="lede">{{ session.name }} · 均线天数 N = <strong>{{ window }}</strong> · 全区间共 {{ divergence_count }} 天仓位分歧</p>
 
 {% if window_error %}<div class="notice error">{{ window_error }}</div>{% endif %}
 
 <div style="margin-bottom:16px;">
-  <a class="btn" href="/session/{{ session.id }}/replay?window={{ window }}">← 返回并排回放</a>
+  <a class="btn" href="/session/{{ session.id }}/replay?window={{ window }}&jump={{ first.index + 1 if first else 1 }}">← 返回并排回放</a>
 </div>
 
 {% if first %}
 <section class="divergence-banner">
   <div class="big">{{ first.date }}：两套回放的目标仓位首次不同</div>
   <div class="muted" style="font-size:13px;margin-top:2px;">
-    这是回放中第一处仓位分歧（第 {{ first.index + 1 }} 个交易日）。
-    下方分别列出两边在该日采用的报价版本，以及各自回看窗口中缺价的日期。
+    这是全区间回放中第一处仓位分歧（第 {{ first.index + 1 }} 个交易日）。
+    下方分别列出两边在该日采用的报价版本、同一份行情与 N 下各自的回看窗口，以及各自的缺价日期。
   </div>
 </section>
 
@@ -26,16 +26,17 @@
   <section class="card">
     <div class="side-head {{ side }}">
       <h2>{{ STREAM_LABELS[stream] }}</h2>
+      <span class="muted mono">N = {{ window }}</span>
     </div>
     <p class="sub" style="margin-top:-4px;">{{ STREAM_DESCRIPTIONS[stream] }}</p>
 
     <dl class="kv" style="margin-bottom:16px;">
-      <dt>目标仓位</dt>
+      <dt>该日目标仓位</dt>
       <dd>
         {% if day.position %}<span class="tag hold">持有</span>{% else %}<span class="tag flat">空仓</span>{% endif %}
         {% if day.carried %}<span class="tag carry">沿用上次仓位</span>{% endif %}
       </dd>
-      <dt>当日采用报价</dt>
+      <dt>当日采用的报价版本</dt>
       <dd>
         {% if day.quote %}
           <strong>{{ day.quote.close }}</strong>
@@ -53,25 +54,26 @@
             <span class="muted">· 当日收盘{{ '高于' if day.quote.close > day.average else '不高于' }}均价</span>
           {% endif %}
         {% else %}
-          <span class="muted">未计算（缺价或前 N 个交易日不足）</span>
+          <span class="muted">未计算（缺价、窗口内缺价或前 N 个交易日不足）</span>
         {% endif %}
       </dd>
     </dl>
 
-    <h2 style="font-size:14px;">该日回看窗口（前 {{ window }} 个交易日）</h2>
+    <h2 style="font-size:14px;">该日回看窗口（前 {{ window }} 个交易日，按同口径取价）</h2>
     {% if day.window %}
-    <div class="scroll">
+    <div class="scroll window-scroll">
       <table>
         <thead>
           <tr>
             <th style="text-align:left;">交易日</th>
             <th>采用收盘价</th>
             <th>版本发布时刻</th>
+            <th>缺价</th>
           </tr>
         </thead>
         <tbody>
           {% for entry in day.window %}
-          <tr>
+          <tr{% if entry.missing %} class="divergent"{% endif %}>
             <td class="date">{{ entry.date }}</td>
             <td>
               {% if entry.quote %}{{ entry.quote.close }}{% else %}<span class="tag missing">缺价</span>{% endif %}
@@ -79,7 +81,12 @@
             <td>
               {% if entry.quote %}<span class="mono">{{ entry.quote.published_at|fmt_dt }}</span>{% else %}—{% endif %}
             </td>
+            <td>
+              {% if entry.missing %}<span class="tag missing">是</span>{% else %}<span class="muted">否</span>{% endif %}
+            </td>
           </tr>
+          {% else %}
+          <tr><td colspan="4" class="muted">该日之前没有交易日。</td></tr>
           {% endfor %}
         </tbody>
       </table>
@@ -88,10 +95,10 @@
     <p class="empty">该日之前不足 {{ window }} 个交易日。</p>
     {% endif %}
 
-    <h2 style="font-size:14px;margin-top:18px;">该日缺价日期（含回看窗口）</h2>
+    <h2 style="font-size:14px;margin-top:18px;">该日缺价日期（当日 + 回看窗口）</h2>
     {% if day.missing_dates %}
       <p>{% for d in day.missing_dates %}<span class="tag missing mono">{{ d }}</span> {% endfor %}</p>
-      <p class="hint">这些日期在该口径下没有可用报价，因此该日未计算信号，仓位沿用上一次。</p>
+      <p class="hint">这些日期在该口径下没有可用报价，因此该日未计算信号，该栏仓位接续其上一交易日的仓位。</p>
     {% else %}
       <p class="muted">当日及回看窗口内均无缺价。</p>
     {% endif %}
@@ -144,7 +151,12 @@
         {{ STREAM_LABELS[stream] }}
       </h2>
       {% if missing_by_stream[stream] %}
-        <p>{% for d in missing_by_stream[stream] %}<span class="tag missing mono">{{ d }}</span> {% endfor %}</p>
+        <p>
+          {% for d in missing_by_stream[stream][:80] %}<span class="tag missing mono">{{ d }}</span> {% endfor %}
+          {% if missing_by_stream[stream]|length > 80 %}
+            <span class="muted">… 共 {{ missing_by_stream[stream]|length }} 天，仅列出前 80 天。</span>
+          {% endif %}
+        </p>
       {% else %}
         <p class="muted">无缺价日期。</p>
       {% endif %}

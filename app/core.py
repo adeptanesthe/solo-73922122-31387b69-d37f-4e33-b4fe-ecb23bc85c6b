@@ -29,10 +29,20 @@ Two quote streams are compared:
 A trading day for which a stream cannot resolve a quote is *missing* for
 that stream. Missing quotes never fabricate a price: the replay carries the
 previous position of that stream forward, and positions start flat.
+
+Memory model
+------------
+Replays stream over the days and keep only per-day results plus a rolling
+window sum: O(trading days + records). The N-entry look-back window is
+``N`` wide, never materialised per day (the old implementation stored one
+window tuple per day, i.e. O(days * N) objects). Window *details* used by
+the first-divergence page are recomputed lazily for the single day on
+display, so a request's extra memory is O(days + records + N).
 """
 
 from __future__ import annotations
 
+import bisect
 import csv
 import datetime as dt
 import io
@@ -101,11 +111,36 @@ class WindowEntry:
 class DayResult:
     date: dt.date
     quote: Quote | None
-    window: tuple[WindowEntry, ...]
     average: float | None
     position: bool
     carried: bool
-    missing_dates: tuple[dt.date, ...]
+    # Back-reference used only to rebuild window detail on demand. It keeps
+    # ``window``/``missing_dates`` out of the per-day hot path so a long
+    # replay does not allocate O(days * N) window entries.
+    _dataset: Dataset | None = field(default=None, repr=False, compare=False)
+    _stream: str = field(default="", repr=False, compare=False)
+    _window: int = field(default=0, repr=False, compare=False)
+    _index: int = field(default=-1, repr=False, compare=False)
+
+    @property
+    def window(self) -> tuple[WindowEntry, ...]:
+        """The previous-N trading days resolved under this day's rule.
+
+        Computed on demand (O(N)); only the first-divergence page needs it.
+        """
+        if self._dataset is None or self._index < 0:
+            return ()
+        return self._dataset.window_entries(
+            self._index, self._stream, self._window
+        )
+
+    @property
+    def missing_dates(self) -> tuple[dt.date, ...]:
+        dates: list[dt.date] = []
+        if self.quote is None:
+            dates.append(self.date)
+        dates.extend(entry.date for entry in self.window if entry.missing)
+        return tuple(dates)
 
 
 @dataclass
@@ -139,6 +174,8 @@ class Divergence:
 class Dataset:
     days: list[dt.date]
     revisions: dict[dt.date, list[Record]]
+    # Revisions in global publication order, used by the streaming replay.
+    ordered: list[Record] = field(default_factory=list)
 
     @property
     def first_day(self) -> dt.date:
@@ -166,15 +203,26 @@ class Dataset:
         if as_of is None:
             chosen = rows[-1]
         else:
-            chosen = None
-            for row in rows:
-                if row.published_at <= as_of:
-                    chosen = row
-                else:
-                    break
-            if chosen is None:
+            # ``rows`` is ordered by (published_at, seq); bisect_right also
+            # includes revisions published exactly at the cut-off.
+            index = bisect.bisect_right(
+                rows, as_of, key=lambda row: row.published_at
+            )
+            if index == 0:
                 return None
+            chosen = rows[index - 1]
         return Quote(close=chosen.close, published_at=chosen.published_at)
+
+    def window_entries(
+        self, index: int, stream: str, window: int
+    ) -> tuple[WindowEntry, ...]:
+        day = self.days[index]
+        as_of = self.decision_moment(day) if stream == STREAM_DECISION else None
+        start = max(0, index - window)
+        return tuple(
+            WindowEntry(date=prior, quote=self.resolve(prior, as_of))
+            for prior in self.days[start:index]
+        )
 
 
 def _parse_date(value: str, where: str) -> dt.date:
@@ -283,15 +331,167 @@ def build_dataset(records: Sequence[Record]) -> Dataset:
     ordered = sorted(records, key=lambda r: (r.published_at, r.seq))
     for record in ordered:
         grouped.setdefault(record.date, []).append(record)
-    return Dataset(days=sorted(grouped), revisions=grouped)
+    return Dataset(days=sorted(grouped), revisions=grouped, ordered=ordered)
 
 
 def build_dataset_from_csv(text: str) -> Dataset:
     return build_dataset(parse_records(text))
 
 
-def _average(values: Sequence[int]) -> float:
-    return sum(values) / len(values)
+def _check_window(window: int) -> None:
+    if isinstance(window, bool) or not isinstance(window, int):
+        raise DataError("均线天数必须为整数")
+    if window < 1 or window > MAX_WINDOW:
+        raise DataError(f"均线天数必须在 1 到 {MAX_WINDOW} 之间")
+
+
+def _check_stream(stream: str) -> None:
+    if stream not in STREAMS:
+        raise DataError(f"未知报价流：{stream!r}")
+
+
+def _day_result(
+    dataset: Dataset,
+    stream: str,
+    window: int,
+    index: int,
+    day: dt.date,
+    quote: Quote | None,
+    average: float | None,
+    position: bool,
+    carried: bool,
+) -> DayResult:
+    return DayResult(
+        date=day,
+        quote=quote,
+        average=average,
+        position=position,
+        carried=carried,
+        _dataset=dataset,
+        _stream=stream,
+        _window=window,
+        _index=index,
+    )
+
+
+def _replay_final(dataset: Dataset, window: int) -> ReplayResult:
+    """Hindsight stream: every day's quote is its final revision."""
+    result = ReplayResult(stream=STREAM_FINAL, window=window)
+    days = dataset.days
+    finals = [dataset.revisions[day][-1] for day in days]
+    closes = [record.close for record in finals]
+    position = False
+    window_sum = 0
+    for index, day in enumerate(days):
+        if index > 0:
+            window_sum += closes[index - 1]
+            leaving = index - 1 - window
+            if leaving >= 0:
+                window_sum -= closes[leaving]
+        quote = Quote(
+            close=finals[index].close, published_at=finals[index].published_at
+        )
+        if index < window:
+            average = None
+            carried = True
+            new_position = position
+        else:
+            average = window_sum / window
+            new_position = quote.close > average
+            carried = False
+        result.days.append(
+            _day_result(
+                dataset, STREAM_FINAL, window, index, day,
+                quote, average, new_position, carried,
+            )
+        )
+        position = new_position
+    return result
+
+
+def _replay_decision(dataset: Dataset, window: int) -> ReplayResult:
+    """16:30 stream: resolve every day at that day's decision cut-off.
+
+    A single forward pointer over the globally publication-ordered revisions
+    increments the visible version of each trading day as the cut-off
+    advances. Only the rolling window sum is kept; window entry detail is
+    rebuilt lazily by :meth:`Dataset.window_entries`.
+    """
+    result = ReplayResult(stream=STREAM_DECISION, window=window)
+    days = dataset.days
+    ordered = dataset.ordered
+    count = len(days)
+
+    seen_close: list[int | None] = [None] * count
+    seen_published: list[dt.datetime | None] = [None] * count
+    pointer = 0
+    window_sum = 0
+    window_missing = 0
+    position = False
+
+    for index, day in enumerate(days):
+        # Slide the rolling window to [index - window, index). This happens
+        # before the cut-off advance so later revisions update a day that is
+        # already counted in the window.
+        if index > 0:
+            added = seen_close[index - 1]
+            if added is None:
+                window_missing += 1
+            else:
+                window_sum += added
+            leaving = index - 1 - window
+            if leaving >= 0:
+                removed = seen_close[leaving]
+                if removed is None:
+                    window_missing -= 1
+                else:
+                    window_sum -= removed
+
+        as_of = dataset.decision_moment(day)
+        start = index - window if index >= window else 0
+        while pointer < len(ordered) and ordered[pointer].published_at <= as_of:
+            record = ordered[pointer]
+            day_index = bisect.bisect_left(days, record.date)
+            old = seen_close[day_index]
+            in_window = start <= day_index < index
+            if in_window:
+                if old is None:
+                    window_missing -= 1
+                else:
+                    window_sum -= old
+            seen_close[day_index] = record.close
+            seen_published[day_index] = record.published_at
+            if in_window:
+                window_sum += record.close
+            pointer += 1
+
+        if seen_close[index] is None:
+            quote = None
+            average = None
+            carried = True
+            new_position = position
+        else:
+            quote = Quote(
+                close=seen_close[index], published_at=seen_published[index]
+            )
+            if index < window or window_missing:
+                average = None
+                carried = True
+                new_position = position
+            else:
+                average = window_sum / window
+                new_position = quote.close > average
+                carried = False
+
+        result.days.append(
+            _day_result(
+                dataset, STREAM_DECISION, window, index, day,
+                quote, average, new_position, carried,
+            )
+        )
+        position = new_position
+
+    return result
 
 
 def replay(dataset: Dataset, window: int, stream: str) -> ReplayResult:
@@ -311,63 +511,18 @@ def replay(dataset: Dataset, window: int, stream: str) -> ReplayResult:
       no signal is computed and the previous position is carried forward.
 
     Positions start flat before the first resolvable signal.
+
+    The implementation streams over the days with a rolling window sum, so
+    memory is O(days + records) regardless of ``window``; the per-day
+    ``DayResult.window`` detail is computed lazily only when requested.
     """
-    if stream not in STREAMS:
-        raise DataError(f"未知报价流：{stream!r}")
-    if isinstance(window, bool) or not isinstance(window, int):
-        raise DataError("均线天数必须为整数")
-    if window < 1 or window > MAX_WINDOW:
-        raise DataError(f"均线天数必须在 1 到 {MAX_WINDOW} 之间")
-
-    result = ReplayResult(stream=stream, window=window)
-    position = False
-
-    for index, day in enumerate(dataset.days):
-        as_of = dataset.decision_moment(day) if stream == STREAM_DECISION else None
-        quote = dataset.resolve(day, as_of)
-
-        previous_days = dataset.days[max(0, index - window):index]
-        window_entries: list[WindowEntry] = []
-        window_quotes: list[int] = []
-        window_complete = len(previous_days) == window
-        for prior_day in previous_days:
-            prior_quote = dataset.resolve(prior_day, as_of)
-            window_entries.append(WindowEntry(date=prior_day, quote=prior_quote))
-            if prior_quote is None:
-                window_complete = False
-            else:
-                window_quotes.append(prior_quote.close)
-
-        missing_dates: list[dt.date] = []
-        if quote is None:
-            missing_dates.append(day)
-        missing_dates.extend(
-            entry.date for entry in window_entries if entry.missing
-        )
-
-        average: float | None = None
-        if quote is None or not window_complete:
-            carried = True
-            new_position = position
-        else:
-            average = _average(window_quotes)
-            new_position = quote.close > average
-            carried = False
-
-        result.days.append(
-            DayResult(
-                date=day,
-                quote=quote,
-                window=tuple(window_entries),
-                average=average,
-                position=new_position,
-                carried=carried,
-                missing_dates=tuple(missing_dates),
-            )
-        )
-        position = new_position
-
-    return result
+    _check_stream(stream)
+    _check_window(window)
+    if not dataset.days:
+        raise DataError("没有可回放的行情记录")
+    if stream == STREAM_DECISION:
+        return _replay_decision(dataset, window)
+    return _replay_final(dataset, window)
 
 
 def find_divergence(left: ReplayResult, right: ReplayResult) -> Divergence | None:

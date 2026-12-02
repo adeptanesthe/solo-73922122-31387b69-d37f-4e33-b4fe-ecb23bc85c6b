@@ -14,15 +14,15 @@
 <div class="stats">
   <div class="stat"><div class="k">均线天数 N</div><div class="v">{{ window }}</div></div>
   <div class="stat"><div class="k">仓位分歧天数</div><div class="v">{{ divergence_count }}</div></div>
-  <div class="stat"><div class="k">16:30 缺价日</div><div class="v">{{ missing_by_stream[STREAM_DECISION]|length }}</div></div>
-  <div class="stat"><div class="k">最终价缺价日</div><div class="v">{{ missing_by_stream[STREAM_FINAL]|length }}</div></div>
+  <div class="stat"><div class="k">16:30 缺价日</div><div class="v">{{ missing_counts[STREAM_DECISION] }}</div></div>
+  <div class="stat"><div class="k">最终价缺价日</div><div class="v">{{ missing_counts[STREAM_FINAL] }}</div></div>
 </div>
 
 {% if divergence_count %}
   <div class="divergence-banner">
-    <div class="big">首次仓位分歧：{{ first_divergence.date }}</div>
+    <div class="big">首次仓位分歧：{{ first_divergence.date }}（第 {{ first_divergence.index + 1 }} 个交易日）</div>
     <div class="muted" style="font-size:13px;margin-top:2px;">
-      这是回放中两套目标仓位第一次不同的一天。点开可查看两边各自采用的报价版本与各自的缺价日期。
+      这是全区间回放中两套目标仓位第一次不同的一天。点开可查看两边各自采用的报价版本、回看窗口与各自的缺价日期。
     </div>
     <div style="margin-top:10px;">
       <a class="btn primary" href="/session/{{ session.id }}/divergence?window={{ window }}">
@@ -32,7 +32,7 @@
   </div>
 {% else %}
   <div class="notice warn">
-    该均线天数下两套回放的逐日目标仓位完全一致（共 {{ rows|length }} 个交易日），没有仓位分歧。
+    该均线天数下两套回放的逐日目标仓位完全一致（共 {{ total }} 个交易日），没有仓位分歧。
   </div>
 {% endif %}
 
@@ -41,12 +41,33 @@
     <form method="get" action="/session/{{ session.id }}/replay">
       <label for="window">均线天数 N</label>
       <input id="window" type="number" name="window" min="1" max="{{ MAX_WINDOW }}" value="{{ window }}">
+      <label for="jump" style="margin-left:6px;">跳到交易日</label>
+      <input id="jump" class="jump-input" type="text" name="jump" value="{{ jump }}" placeholder="交易日序号或 YYYY-MM-DD">
       <button type="submit">重新回放</button>
     </form>
     <span class="muted" style="font-size:13px;">数据已载入，改天数无需重新导入。</span>
     {% if divergence_count %}
       <a class="btn" style="margin-left:auto;" href="/session/{{ session.id }}/divergence?window={{ window }}">首次分歧详情</a>
     {% endif %}
+  </div>
+
+  {% if page_error %}<div class="notice error">{{ page_error }}</div>{% endif %}
+
+  <div class="pager">
+    <span>
+      第 {{ page_start }}–{{ page_stop }} 个交易日，共 {{ total }} 个
+      （第 {{ page }} / {{ pages }} 页，每页最多 {{ per_page }} 日）
+    </span>
+    <span class="pager-links">
+      {% if page > 1 %}
+        <a class="btn" href="/session/{{ session.id }}/replay?window={{ window }}&page=1">« 首页</a>
+        <a class="btn" href="/session/{{ session.id }}/replay?window={{ window }}&page={{ page - 1 }}">‹ 上一页</a>
+      {% endif %}
+      {% if page < pages %}
+        <a class="btn" href="/session/{{ session.id }}/replay?window={{ window }}&page={{ page + 1 }}">下一页 ›</a>
+        <a class="btn" href="/session/{{ session.id }}/replay?window={{ window }}&page={{ pages }}">末页 »</a>
+      {% endif %}
+    </span>
   </div>
 
   <div class="scroll">
@@ -72,7 +93,7 @@
       <tbody>
         {% for row in rows %}
         <tr class="{% if row.differs %}divergent{% endif %}">
-          <td class="date">{{ row.left.date }}</td>
+          <td class="date"><span class="muted" style="font-weight:400;">#{{ row.index }}</span> {{ row.left.date }}</td>
           {% for side in ['left', 'right'] %}
             {% set day = row[side] %}
             <td class="{{ side }}-cell">
@@ -98,7 +119,8 @@
     </table>
   </div>
   <p class="legend">
-    “沿用”表示该日未产生新信号（当日缺价、回看窗口内有缺价，或前 N 个交易日不足），目标仓位沿用上一次。
+    “沿用”表示该日未产生新信号（当日缺价、回看窗口内有缺价，或前 N 个交易日不足），目标仓位沿用该栏上一交易日的仓位；
+    即使上一交易日不在当前页，仓位也在全区间回放中接续，绝不会因翻页而重置为空仓。
     均价为前 N 个交易日收盘价的简单平均，不含当日。
   </p>
 </section>

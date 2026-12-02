@@ -408,3 +408,185 @@ def test_unknown_session_and_download(client):
 def test_healthz(client):
     response = client.get("/healthz")
     assert response.json()["status"] == "ok"
+
+
+# --------------------------------------------------------------------------
+# Pagination, jump-to-day and whole-range statistics
+# --------------------------------------------------------------------------
+
+def _load_csv(client, text, name="data.csv"):
+    store.clear()
+    response = client.post(
+        "/load",
+        files={"file": (name, text.encode(), "text/csv")},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    return re.search(r"/session/([^/]+)/", response.headers["location"]).group(1)
+
+
+def _row_html(html: str, index: int) -> str:
+    marker = f"#{index}</span>"
+    start = html.rindex("<tr", 0, html.index(marker))
+    return html[start:html.index("</tr>", html.index(marker))]
+
+
+def _left_position(seg: str) -> bool:
+    left = seg.split("right-cell")[0]
+    assert "tag carry" not in left or "tag" in left
+    return "tag hold" in left
+
+
+def _flat_series(n: int, close: int = 100):
+    return dataset_from([close_only(i, close) for i in range(n)])
+
+
+def test_page_shows_at_most_100_days_and_whole_range_stats(client):
+    # 250 trading days, one divergence on the last day only.
+    rows = [close_only(i, 100) for i in range(249)]
+    rows.append((day(249), f"{day(249)} 16:05:00", 100))
+    rows.append((day(249), f"{day(249)} 18:00:00", 300))
+    ds = dataset_from(rows)
+    sid = _load_csv(client, dataset_to_csv(ds))
+    page = client.get(f"/session/{sid}/replay", params={"window": 2, "page": 1})
+    assert page.status_code == 200
+    assert page.text.count('class="date"') == 100
+    # Stats must be whole-range, not page-local: divergence is on day 250.
+    assert "仓位分歧天数</div><div class=\"v\">1</div>" in page.text
+    assert "首次仓位分歧：" in page.text and str(day(249)) in page.text
+    assert "第 1–100 个交易日，共 250 个" in page.text
+    assert "第 1 / 3 页" in page.text
+
+
+def test_page_three_has_the_tail_and_no_more_than_100(client):
+    rows = [close_only(i, 100) for i in range(250)]
+    sid = _load_csv(client, csv_text(rows))
+    page = client.get(f"/session/{sid}/replay", params={"window": 1, "page": 3})
+    assert page.text.count('class="date"') == 50
+    assert "第 201–250 个交易日，共 250 个" in page.text
+
+
+def test_jump_to_trading_day_number_and_date(client):
+    rows = [close_only(i, 100) for i in range(250)]
+    sid = _load_csv(client, csv_text(rows))
+    by_number = client.get(f"/session/{sid}/replay", params={"window": 1, "jump": 105})
+    assert str(day(104)) in by_number.text
+    assert "#105" in by_number.text
+    assert "第 101–200 个交易日" in by_number.text
+    by_date = client.get(
+        f"/session/{sid}/replay", params={"window": 1, "jump": day(104)}
+    )
+    assert "第 101–200 个交易日" in by_date.text
+    assert day(104) in by_date.text
+
+
+def test_jump_out_of_range_is_reported(client):
+    rows = [close_only(i, 100) for i in range(150)]
+    sid = _load_csv(client, csv_text(rows))
+    page = client.get(f"/session/{sid}/replay", params={"window": 1, "jump": 151})
+    assert page.status_code == 200
+    assert "交易日序号必须在 1 到 150 之间" in page.text
+    page = client.get(
+        f"/session/{sid}/replay", params={"window": 1, "jump": "2027-01-01"}
+    )
+    assert "不是已载入数据中的交易日" in page.text
+
+
+def test_page_number_clamps_to_last_page(client):
+    rows = [close_only(i, 100) for i in range(150)]
+    sid = _load_csv(client, csv_text(rows))
+    page = client.get(f"/session/{sid}/replay", params={"window": 1, "page": 99})
+    assert "第 101–150 个交易日" in page.text
+    page = client.get(f"/session/{sid}/replay", params={"window": 1, "page": "x"})
+    assert "页码必须为整数" in page.text
+
+
+def test_missing_day_after_page_boundary_carries_previous_page_position(client):
+    """A missing day on page 2 must carry the position from page 1."""
+    rows = [
+        close_only(0, 100),
+        close_only(1, 100),
+        close_only(2, 200),  # rise -> decision holds on day 3
+    ]
+    # Stay long for the rest of the dataset so that day 101 on page 2 (whose
+    # 16:30 quote is missing) must carry a long position from day 100 on page 1.
+    rows.extend(close_only(i, 500 + i) for i in range(3, 150))
+    # Trading day 101 (index 100, first row of page 2) has only a late quote,
+    # so the 16:30 stream is missing there and must stay long from day 100.
+    rows = [r for r in rows if not (r[0] == day(100))]
+    rows.append((day(100), f"{day(100)} 18:00:00", 1000))
+    ds = dataset_from(rows)
+    sid = _load_csv(client, dataset_to_csv(ds))
+
+    left = replay(ds, 2, STREAM_DECISION)
+    assert left.days[99].position is True
+    assert left.days[100].quote is None and left.days[100].carried
+    assert left.days[100].position is True  # carried from index 99 (page 1)
+
+    page1 = client.get(f"/session/{sid}/replay", params={"window": 2, "page": 1})
+    page2 = client.get(f"/session/{sid}/replay", params={"window": 2, "page": 2})
+    assert _left_position(_row_html(page1.text, 100)) is True
+    seg = _row_html(page2.text, 101)
+    assert "缺价" in seg.split("right-cell")[0]
+    assert "tag carry" in seg
+    assert _left_position(seg) is True
+
+
+def test_old_divergence_link_keeps_its_window(client):
+    rows = [close_only(i, 100) for i in range(20)]
+    rows.append((day(20), f"{day(20)} 16:05:00", 100))
+    rows.append((day(20), f"{day(20)} 18:00:00", 300))
+    sid = _load_csv(client, csv_text(rows))
+    div = client.get(f"/session/{sid}/divergence", params={"window": 5})
+    assert "N = <strong>5</strong>" in div.text
+    assert day(20) in div.text
+    # Changing N on the replay page does not change what an old link resolves to.
+    client.get(f"/session/{sid}/replay", params={"window": 1})
+    div_again = client.get(f"/session/{sid}/divergence", params={"window": 5})
+    assert "N = <strong>5</strong>" in div_again.text
+    assert day(20) in div_again.text
+
+
+def test_divergence_page_recomputes_window_detail_from_same_n(client):
+    rows = [
+        close_only(0, 100),
+        close_only(1, 100),
+        (day(2), f"{day(2)} 17:00:00", 120),  # decision missing on day 2
+        close_only(3, 100),
+        close_only(4, 100),
+    ]
+    sid = _load_csv(client, csv_text(rows))
+    div = client.get(f"/session/{sid}/divergence", params={"window": 2})
+    assert div.status_code == 200
+    assert "回看窗口（前 2 个交易日" in div.text
+    assert "该日缺价" in div.text
+    assert "该日缺价日期" in div.text
+    # Each side must show its own look-back window for the same day and N.
+    assert "采用收盘价" in div.text
+    # The look-back window of the first divergence lists every prior day.
+    for i in range(2):
+        assert str(day(i)) in div.text
+    # Quote resolution in the detail matches the same N the page reports.
+    ds = dataset_from(rows)
+    first = find_divergence(
+        replay(ds, 2, STREAM_DECISION), replay(ds, 2, STREAM_FINAL)
+    )
+    assert first is not None
+    for entry in first.left.window:
+        assert str(entry.date) in div.text
+    # The final stream's window on the same day uses the later revision of day 2.
+    assert "120" in div.text
+    # Switching N later does not change the detail of an already-open link.
+    client.get(f"/session/{sid}/replay", params={"window": 5})
+    again = client.get(f"/session/{sid}/divergence", params={"window": 2})
+    assert "回看窗口（前 2 个交易日" in again.text
+
+
+def test_replay_window_still_bounded_after_pagination(client):
+    rows = [close_only(i, 100) for i in range(5)]
+    sid = _load_csv(client, csv_text(rows))
+    for bad in ("0", "501", "-3"):
+        page = client.get(f"/session/{sid}/replay", params={"window": bad})
+        assert page.status_code == 200
+        assert "均线天数必须在 1 到 500 之间" in page.text
+

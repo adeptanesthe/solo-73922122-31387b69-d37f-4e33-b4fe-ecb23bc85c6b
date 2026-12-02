@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import bisect
+import contextlib
 import datetime as dt
+import math
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, Request, UploadFile
@@ -33,9 +37,46 @@ BASE_DIR = Path(__file__).resolve().parent
 SAMPLE_PATH = BASE_DIR / "data" / "sample.csv"
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
-app = FastAPI(title="均线回放对照", version=__version__)
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    _limit_worker_threads()
+    yield
+
+
+app = FastAPI(
+    title="均线回放对照", version=__version__, lifespan=_lifespan
+)
+
+# Every page request replays the whole dataset. Letting FastAPI fan those out
+# across its default 40 worker threads would reserve 40 * 8 MiB of thread
+# stacks -- more than the whole 256 MiB address-space budget before any replay
+# memory is allocated. Keep the pool small and the stacks small; the heavy
+# pages then run with bounded, predictable memory.
+WORKER_THREADS = 4
+THREAD_STACK_BYTES = 512 * 1024
+
+
+def _limit_worker_threads() -> None:
+    """Shrink FastAPI's worker pool and per-thread stack reservation.
+
+    AnyIO's default limiter is 40 threads and ``threading`` uses the platform
+    stack size (~8 MiB on Linux): 40 * 8 MiB alone would exhaust the 256 MiB
+    address-space budget. The limiter is an AnyIO ``RunVar``, so it must be
+    applied from inside the running event loop.
+    """
+    import anyio.to_thread
+
+    threading.stack_size(THREAD_STACK_BYTES)
+    try:
+        current = anyio.to_thread.current_default_thread_limiter()
+        current.total_tokens = WORKER_THREADS
+    except RuntimeError:  # pragma: no cover - no loop (e.g. bare import)
+        pass
+
 
 DEFAULT_WINDOW = 5
+PER_PAGE = 100
 
 
 def _parse_window(raw: str | int | None) -> int:
@@ -48,6 +89,41 @@ def _parse_window(raw: str | int | None) -> int:
     if value < 1 or value > MAX_WINDOW:
         raise DataError(f"均线天数必须在 1 到 {MAX_WINDOW} 之间")
     return value
+
+
+def _parse_page(raw: str | int | None, pages: int) -> int:
+    """1-based page number, clamped to ``[1, pages]``."""
+    if raw is None or str(raw).strip() == "":
+        return 1
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise DataError(f"页码必须为整数，实际为 {raw!r}")
+    return min(max(value, 1), pages)
+
+
+def _locate_day(dataset: Dataset, raw: str | None) -> int | None:
+    """Resolve a jump target (trading-day number or YYYY-MM-DD) to an index."""
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    if text.isdigit():
+        index = int(text) - 1
+        if 0 <= index < len(dataset.days):
+            return index
+        raise DataError(
+            f"交易日序号必须在 1 到 {len(dataset.days)} 之间，实际为 {text!r}"
+        )
+    try:
+        target = dt.date.fromisoformat(text)
+    except ValueError:
+        raise DataError(
+            f"无法识别的跳转目标 {text!r}，请用交易日序号或 YYYY-MM-DD"
+        ) from None
+    index = bisect.bisect_left(dataset.days, target)
+    if index < len(dataset.days) and dataset.days[index] == target:
+        return index
+    raise DataError(f"{text} 不是已载入数据中的交易日")
 
 
 def _describe_dataset(dataset: Dataset) -> dict:
@@ -69,20 +145,14 @@ def _describe_dataset(dataset: Dataset) -> dict:
     }
 
 
-def _missing_by_stream(dataset: Dataset) -> dict[str, list[dt.date]]:
-    result: dict[str, list[dt.date]] = {}
-    for stream in STREAMS:
-        missing: list[dt.date] = []
-        for day in dataset.days:
-            as_of = (
-                dataset.decision_moment(day)
-                if stream == STREAM_DECISION
-                else None
-            )
-            if dataset.resolve(day, as_of) is None:
-                missing.append(day)
-        result[stream] = missing
-    return result
+def _missing_by_stream(
+    left, right
+) -> dict[str, list[dt.date]]:
+    """Trading days with no resolvable quote in each stream (whole range)."""
+    return {
+        result.stream: [d.date for d in result.days if d.quote is None]
+        for result in (left, right)
+    }
 
 
 templates.env.filters["fmt_dt"] = lambda v: (
@@ -189,7 +259,11 @@ def _expired(request: Request) -> HTMLResponse:
 
 @app.get("/session/{sid}/replay", response_class=HTMLResponse)
 def replay_page(
-    request: Request, sid: str, window: str | None = None
+    request: Request,
+    sid: str,
+    window: str | None = None,
+    page: str | None = None,
+    jump: str | None = None,
 ) -> HTMLResponse:
     session = store.get(sid)
     if session is None:
@@ -205,11 +279,37 @@ def replay_page(
     dataset = session.dataset
     left = replay(dataset, window_value, STREAM_DECISION)
     right = replay(dataset, window_value, STREAM_FINAL)
+    total = len(dataset.days)
+    pages = max(1, math.ceil(total / PER_PAGE))
+
+    page_error: str | None = None
+    try:
+        target = _locate_day(dataset, jump)
+        if target is None:
+            page_value = _parse_page(page, pages)
+        else:
+            # Jump to the page containing the requested trading day.
+            page_value = target // PER_PAGE + 1
+    except DataError as exc:
+        page_error = str(exc)
+        page_value = 1
+
+    start = (page_value - 1) * PER_PAGE
+    stop = min(start + PER_PAGE, total)
     rows = [
-        {"left": a, "right": b, "differs": a.position != b.position}
-        for a, b in zip(left.days, right.days)
+        {
+            "index": index + 1,
+            "left": left.days[index],
+            "right": right.days[index],
+            "differs": left.days[index].position != right.days[index].position,
+        }
+        for index in range(start, stop)
     ]
-    missing = _missing_by_stream(dataset)
+    first = find_divergence(left, right)
+    missing_counts = {
+        result.stream: sum(1 for d in result.days if d.quote is None)
+        for result in (left, right)
+    }
 
     return templates.TemplateResponse(
         request,
@@ -219,12 +319,18 @@ def replay_page(
             "dataset_info": _describe_dataset(dataset),
             "window": window_value,
             "window_error": window_error,
+            "page_error": page_error,
+            "jump": jump or "",
             "rows": rows,
-            "left": left,
-            "right": right,
+            "total": total,
+            "page": page_value,
+            "pages": pages,
+            "per_page": PER_PAGE,
+            "page_start": start + 1,
+            "page_stop": stop,
             "divergence_count": divergence_count(left, right),
-            "first_divergence": find_divergence(left, right),
-            "missing_by_stream": missing,
+            "first_divergence": first,
+            "missing_counts": missing_counts,
         },
     )
 
@@ -248,7 +354,7 @@ def divergence_page(
     left = replay(dataset, window_value, STREAM_DECISION)
     right = replay(dataset, window_value, STREAM_FINAL)
     first = find_divergence(left, right)
-    missing = _missing_by_stream(dataset)
+    missing = _missing_by_stream(left, right)
 
     quote_differs = False
     if first is not None:

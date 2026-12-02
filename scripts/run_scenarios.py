@@ -133,6 +133,24 @@ def main() -> int:
     )
 
     check("健康检查", client.get("/healthz").status_code, 200)
+
+    # Pagination / jump checks on a long synthetic dataset at the maximum N.
+    synth = build_dataset_from_csv(
+        (ROOT / "examples/synthetic_12000.csv").read_text(encoding="utf-8")
+    )
+    sid_syn = store.create(synth, name="synthetic_12000.csv").id
+    big = client.get(f"/session/{sid_syn}/replay", params={"window": 500})
+    check("合成长数据回放页 200", big.status_code, 200)
+    check("每页最多 100 行", big.text.count('class="date"'), 100)
+    check("页首统计为全区间分歧天数", "仓位分歧天数</div><div class=\"v\">116</div>" in big.text, True)
+    check("可跳到第 601 个交易日", "#601" in client.get(
+        f"/session/{sid_syn}/replay", params={"window": 500, "jump": 601}
+    ).text, True)
+    div_big = client.get(f"/session/{sid_syn}/divergence", params={"window": 500})
+    check("长窗口分歧页 200", div_big.status_code, 200)
+    check("分歧页按 N=500 展示", "N = <strong>500</strong>" in div_big.text, True)
+    check("分歧页含回看窗口表", "回看窗口（前 500 个交易日" in div_big.text, True)
+
     print("\nALL SCENARIO CHECKS PASSED")
     return 0
 
